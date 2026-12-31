@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-go@v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Download Tailwind CSS
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(gh api --paginate --slurp repos/tailwindlabs/tailwindcss/releases |
+            jq -r '[.[][] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v4\\.[0-9]+\\.[0-9]+$"))] | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last // ""')"
+          test -n "$version"
+          case "$(go env GOOS)/$(go env GOARCH)" in
+            linux/amd64) asset=tailwindcss-linux-x64 ;;
+            linux/arm64) asset=tailwindcss-linux-arm64 ;;
+            darwin/amd64) asset=tailwindcss-macos-x64 ;;
+            darwin/arm64) asset=tailwindcss-macos-arm64 ;;
+            windows/amd64) asset=tailwindcss-windows-x64.exe ;;
+            *) echo "Unsupported runner platform" >&2; exit 1 ;;
+          esac
+          mkdir -p internal/embed/bins
+          gh release download "$version" --repo tailwindlabs/tailwindcss --pattern "$asset" --dir "$RUNNER_TEMP"
+          gzip -n -9 -c "$RUNNER_TEMP/$asset" > "internal/embed/bins/$asset.gz"
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go run ./cmd/tailwindcss --help

@@ -1,0 +1,99 @@
+name: Sync Tailwind CSS
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Tailwind CSS v4 release tag (empty for latest stable)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REQUESTED_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-go@v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Select release
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$REQUESTED_VERSION"
+          if [[ -z "$version" ]]; then
+            version="$(gh api --paginate --slurp repos/tailwindlabs/tailwindcss/releases |
+              jq -r '[.[][] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v4\\.[0-9]+\\.[0-9]+$"))] | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last // ""')"
+          fi
+          if [[ ! "$version" =~ ^v4\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid Tailwind CSS v4 release tag: $version" >&2
+            exit 1
+          fi
+          gh release view "$version" --repo tailwindlabs/tailwindcss >/dev/null
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          refs="$(git ls-remote --tags --refs origin "refs/tags/$version")"
+          if [[ -n "$refs" ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download and verify binaries
+        if: steps.release.outputs.exists == 'false'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets=(tailwindcss-linux-x64 tailwindcss-linux-arm64 tailwindcss-macos-x64 tailwindcss-macos-arm64 tailwindcss-windows-x64.exe)
+          mkdir -p "$RUNNER_TEMP/tailwindcss" internal/embed/bins
+          cd "$RUNNER_TEMP/tailwindcss"
+          for asset in "${assets[@]}"; do
+            gh release download "$VERSION" --repo tailwindlabs/tailwindcss --pattern "$asset"
+          done
+          release_assets="$(gh api "repos/tailwindlabs/tailwindcss/releases/tags/$VERSION" --jq '.assets[].name')"
+          if grep -Fxq sha256sums.txt <<< "$release_assets"; then
+            gh release download "$VERSION" --repo tailwindlabs/tailwindcss --pattern sha256sums.txt
+            for asset in "${assets[@]}"; do
+              expected="$(awk -v asset="$asset" '{ name=$2; sub(/^\*/, "", name); sub(/^\.\//, "", name); if (name == asset) print $1 }' sha256sums.txt)"
+              if [[ ! "$expected" =~ ^[[:xdigit:]]{64}$ ]]; then
+                echo "Missing or invalid checksum for $asset" >&2
+                exit 1
+              fi
+              printf '%s  %s\n' "$expected" "$asset" | sha256sum -c -
+            done
+          fi
+          for asset in "${assets[@]}"; do
+            gzip -n -9 -c "$asset" > "$GITHUB_WORKSPACE/internal/embed/bins/$asset.gz"
+          done
+      - name: Smoke test
+        if: steps.release.outputs.exists == 'false'
+        run: go run ./cmd/tailwindcss --help
+      - name: Publish orphan tag and release
+        if: steps.release.outputs.exists == 'false'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan "release-$VERSION"
+          git add -A
+          git add -f internal/embed/bins/*.gz
+          git commit -m "Release Tailwind CSS $VERSION"
+          git tag "$VERSION"
+          git push origin "refs/tags/$VERSION"
+          args=()
+          if [[ "$VERSION" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$VERSION" --verify-tag --title "$VERSION" \
+            --notes "Tailwind CSS release notes: https://github.com/tailwindlabs/tailwindcss/releases/tag/$VERSION" "${args[@]}"
+          curl --fail --retry 3 --retry-delay 5 "https://proxy.golang.org/github.com/appkins/go-tailwindcss/v4/@v/$VERSION.info"
